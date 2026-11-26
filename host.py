@@ -21,7 +21,7 @@ DEFAULT_SANS = ['manuals.playstation.net', 'manuals.playstation.sony.com', 'loca
 PLDMGR_IP = None
 PLDMGR_PORT = 9021
 PLDMGR_ELF = None  # set from --pldmgr; when None, pldmgr is never sent
-PLDMGR_DELAY = 5  # seconds to wait after elfldr starts
+PLDMGR_DELAY = 1  # seconds to wait after elfldr starts
 PLDMGR_TRIGGER = 'Created bin thread'  # PS5 log line that arms the timer
 
 _pldmgr_lock = threading.Lock()

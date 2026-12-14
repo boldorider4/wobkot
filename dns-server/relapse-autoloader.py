@@ -4,6 +4,8 @@
     sudo python3 host.py
     sudo python3 host.py --http-port 8080
     sudo python3 host.py --port 1053 --upstream 1.1.1.1
+    sudo python3 host.py --no-autoloader-app-install
+    sudo python3 host.py --payloads payload1.elf,payload2.elf
 
 Point the console DNS at this PC, then open Settings -> User's Guide.
 Sony/PlayStation domains are blocked by default; other queries are
@@ -34474,6 +34476,14 @@ WHITELIST_HOSTS = []
 BLOCK_PATTERNS = ["playstation", "sonyentertainmentnetwork", "sony.com"]
 HOSTS_TO_SPOOF = {"manuals.playstation.net", "manuals.playstation.sony.com"}
 
+# Payload delivery. After the User's Guide opens, the console runs the exploit
+# and starts elfldr on this port. Extra payload files are sent the same way as
+# `nc <console-ip> 9021 < payload.elf`.
+PAYLOAD_PORT = 9021
+PAYLOAD_CONNECT_TIMEOUT = 5.0
+PAYLOAD_RETRY_INTERVAL = 2.0
+PAYLOAD_RETRY_TIMEOUT = 180.0
+
 
 # --- terminal output -------------------------------------------------------
 
@@ -34637,6 +34647,22 @@ def detect_local_ip():
 def validate_ip(value):
     socket.inet_aton(value)
     return value
+
+
+def parse_payload_paths(value):
+    """Parse --payloads into a list of existing absolute file paths."""
+    paths = []
+    for item in value.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        path = os.path.abspath(os.path.expanduser(item))
+        if not os.path.isfile(path):
+            raise argparse.ArgumentTypeError(f"payload file not found: {item}")
+        paths.append(path)
+    if not paths:
+        raise argparse.ArgumentTypeError("expected at least one payload file")
+    return paths
 
 
 # --- DNS -------------------------------------------------------------------
@@ -34817,6 +34843,94 @@ class DNSServer(socketserver.ThreadingUDPServer):
             up.close()
 
 
+# --- payload delivery ------------------------------------------------------
+
+class PayloadSender:
+    """Stream payload files to the console's ELF loader on TCP 9021."""
+
+    def __init__(self, files, port=PAYLOAD_PORT):
+        self.files = [
+            os.path.abspath(os.path.expanduser(path)) for path in files
+        ]
+        self.port = port
+        self._lock = threading.Lock()
+        self._started = False
+
+    def start(self, host):
+        if not host or host.startswith("127.") or host == "::1":
+            note(f"not sending payloads to loopback address {host}.")
+            return
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
+        threading.Thread(target=self._run, args=(host,), daemon=True).start()
+
+    def _run(self, host):
+        deadline = time.monotonic() + PAYLOAD_RETRY_TIMEOUT
+        for path in self.files:
+            if not self._send_file(host, path, deadline):
+                note("payload upload stopped.")
+                return
+
+    def _send_file(self, host, path, deadline):
+        name = os.path.basename(path)
+        try:
+            size = os.path.getsize(path)
+        except OSError as exc:
+            bad(f"Could not read payload {path}: {exc}")
+            return False
+        last_error = None
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(
+                    (host, self.port), timeout=PAYLOAD_CONNECT_TIMEOUT
+                ) as sock:
+                    with open(path, "rb") as payload:
+                        while True:
+                            chunk = payload.read(1 << 16)
+                            if not chunk:
+                                break
+                            sock.sendall(chunk)
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                good(f"Sent {name} ({size} bytes) -> {host}:{self.port}")
+                return True
+            except OSError as exc:
+                last_error = exc
+                time.sleep(PAYLOAD_RETRY_INTERVAL)
+        bad(
+            f"Could not send {name} to {host}:{self.port} within "
+            f"{int(PAYLOAD_RETRY_TIMEOUT)}s ({last_error})"
+        )
+        return False
+
+
+AUTOLOADER_INSTALL_SEND = (
+    b"  await api.log(`[*] Staging and sending ${elfName}...`, \"info\");\n"
+    b"  await api.executePayload(autoloadCode, [elfName, elfBytes]);\n"
+)
+AUTOLOADER_INSTALL_SKIP = (
+    b"  await api.log(\"[*] Autoloader app install disabled; "
+    b"skipping ELF upload.\", \"info\");\n"
+)
+
+
+def _disable_autoloader_app_install(data):
+    """Remove the final installer upload from the autoloader payload.
+
+    The exploit and its "already running/jailbroken" guards stay intact; only
+    the step that streams the Autoloader installer to elfldr is skipped.
+    """
+    if AUTOLOADER_INSTALL_SEND not in data:
+        return data
+    return data.replace(
+        AUTOLOADER_INSTALL_SEND, AUTOLOADER_INSTALL_SKIP, 1
+    )
+
+
 # --- HTTPS / HTTP ----------------------------------------------------------
 
 class GuideHandler(SimpleHTTPRequestHandler):
@@ -34939,6 +35053,9 @@ class GuideHandler(SimpleHTTPRequestHandler):
         if data and (b"[[VERSION_PLACEHOLDER]]" in data or b"[[BUILD_TIME_PLACEHOLDER]]" in data):
             data = data.replace(b"[[VERSION_PLACEHOLDER]]", VERSION.encode("utf-8"))
             data = data.replace(b"[[BUILD_TIME_PLACEHOLDER]]", BUILD_TIME.encode("utf-8"))
+        if (data and shown.endswith("payloads/autoloader.js")
+                and getattr(self.server, "no_autoloader_app_install", False)):
+            data = _disable_autoloader_app_install(data)
 
         ctype = mimetypes.guess_type(shown)[0] or "application/octet-stream"
         if shown.endswith((".js", ".mjs")):
@@ -34958,6 +35075,9 @@ class GuideHandler(SimpleHTTPRequestHandler):
         self._log(f"{self.command} {raw_path} -> {shown}")
         if raw_path.startswith("/document/"):
             self.server.status.on_document()
+            sender = getattr(self.server, "payload_sender", None)
+            if sender is not None:
+                sender.start(self.client_address[0])
         return io.BytesIO(data)
 
 
@@ -34980,7 +35100,8 @@ class GuideHTTPServer(ThreadingHTTPServer):
         super().process_request_thread(request, client_address)
 
 
-def build_server(host, port, allowed_hosts, status, quiet):
+def build_server(host, port, allowed_hosts, status, quiet,
+                 no_autoloader_app_install=False, payload_sender=None):
     handler = lambda *a, **kw: GuideHandler(
         *a, allowed_hosts=allowed_hosts, **kw
     )
@@ -34988,6 +35109,8 @@ def build_server(host, port, allowed_hosts, status, quiet):
     httpd.daemon_threads = True
     httpd.status = status
     httpd.quiet = quiet
+    httpd.no_autoloader_app_install = no_autoloader_app_install
+    httpd.payload_sender = payload_sender
     return httpd
 
 
@@ -35176,7 +35299,9 @@ def parse_args(argv=None):
                "  python3 host.py\n"
                "  python3 host.py --http-port 8080   # desktop testing too\n"
                "  python3 host.py --port 1053 --upstream 1.1.1.1\n"
-               "  python3 host.py --no-block-psn --verbose\n",
+               "  python3 host.py --no-block-psn --verbose\n"
+               "  python3 host.py --no-autoloader-app-install\n"
+               "  python3 host.py --payloads payload1.elf,payload2.elf\n",
     )
     p.add_argument("--ip", type=validate_ip, default=None,
                    help="IP to hand out for the spoofed domain (default: auto).")
@@ -35191,6 +35316,14 @@ def parse_args(argv=None):
     p.add_argument("--no-block-psn", action="store_true",
                    help="Answer PlayStation/Sony domains with the host IP "
                         "instead of NXDOMAIN.")
+    p.add_argument("--no-autoloader-app-install", action="store_true",
+                   help="Run the exploit but skip automatic installation of "
+                        "the Autoloader app.")
+    p.add_argument("--payloads", type=parse_payload_paths, default=None,
+                   metavar="FILES",
+                   help="Comma-separated ELF files to send to the console's "
+                        f"ELF loader on TCP {PAYLOAD_PORT} after the User's "
+                        "Guide opens.")
     p.add_argument("--https-port", type=int, default=443,
                    help="HTTPS TCP port (default: 443).")
     p.add_argument("--http-port", type=int, default=None,
@@ -35248,6 +35381,8 @@ def main(argv=None):
         bad("no spoof hosts configured.")
         return 1
 
+    payload_sender = PayloadSender(args.payloads) if args.payloads else None
+
     width = 52
     def row(t):
         return "   │" + t.center(width) + "│"
@@ -35272,6 +35407,17 @@ def main(argv=None):
     else:
         note("Sony/PlayStation domains get NXDOMAIN (blocks PSN and updates)")
     note(f"other queries are forwarded to {args.upstream}")
+    if args.no_autoloader_app_install:
+        note("Autoloader app install is disabled; only the exploit runs.")
+    if args.payloads:
+        note(
+            f"will send {len(args.payloads)} payload(s) to the console on "
+            f"TCP {PAYLOAD_PORT} after the guide opens"
+        )
+        if not args.no_autoloader_app_install:
+            note("warning: the automatic app install is still enabled and may")
+            note("race the payload upload; pass --no-autoloader-app-install")
+            note("to send only your payloads.")
     good(f"Serving {REPO_ROOT if not EMBEDDED_ZIP_B64 else 'embedded in-memory bundle'}")
     if args.verbose:
         good("Verbose mode: per-request logging on.")
@@ -35302,6 +35448,8 @@ def main(argv=None):
                 "0.0.0.0", args.https_port,
                 spoof_hosts if args.strict_host else None,
                 status, not args.verbose,
+                no_autoloader_app_install=args.no_autoloader_app_install,
+                payload_sender=payload_sender,
             )
         except OSError as exc:
             bad(f"Could not bind HTTPS port {args.https_port}: {exc}")
@@ -35371,8 +35519,11 @@ def main(argv=None):
 
     if args.http_port is not None:
         try:
-            httpd = build_server("0.0.0.0", args.http_port, None, status,
-                                 not args.verbose)
+            httpd = build_server(
+                "0.0.0.0", args.http_port, None, status, not args.verbose,
+                no_autoloader_app_install=args.no_autoloader_app_install,
+                payload_sender=payload_sender,
+            )
         except OSError as exc:
             bad(f"Could not bind HTTP port {args.http_port}: {exc}")
             hint = bind_hint("HTTP", args.http_port, exc)

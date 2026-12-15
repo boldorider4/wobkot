@@ -34769,7 +34769,6 @@ class DNSHandler(socketserver.BaseRequestHandler):
             return
         qid, question_bytes, name, qtype = parsed
         server = self.server
-        server.status.on_dns()
 
         if name in server.spoof_hosts:
             response = build_response(
@@ -34792,13 +34791,15 @@ class DNSHandler(socketserver.BaseRequestHandler):
         else:
             response, verdict = server.forward(data, qid, question_bytes)
 
-        if server.verbose:
-            color = 33 if (
-                verdict == "NXDOMAIN"
-                or "TIMEOUT" in verdict
-                or "ERROR" in verdict
-            ) else 36
-            say(style(f"[DNS]  {name} -> {verdict}", color))
+        color = 31 if ("TIMEOUT" in verdict or "ERROR" in verdict) else 33
+        say(
+            style(
+                f"[DNS]  {self.client_address[0]}  {name}  "
+                f"type={qtype}  -> {verdict}",
+                color,
+            )
+        )
+        server.status.on_dns()
         sock.sendto(response, self.client_address)
 
 
@@ -35264,10 +35265,6 @@ class Status:
         if self._once("dns") and self.enabled:
             say("")
             good("PS5 is talking to us (DNS).")
-            note("On the PS5: Settings -> User's Guide")
-            note("If the DNS is not set yet, do that first:")
-            note("Settings -> Network -> Settings -> Set Up Internet")
-            note("Connection -> Set Up Manually -> DNS Settings")
             say("")
 
     def on_http(self):
@@ -35439,7 +35436,10 @@ def main(argv=None):
                 note(hint)
             return 1
         threading.Thread(target=dns.serve_forever, daemon=True).start()
-        good(f"DNS on UDP {args.port}")
+        good(
+            f"DNS spoofer on UDP {args.port} "
+            f"(live queries appear in yellow below)"
+        )
         servers.append(dns)
 
     if not args.no_https:
